@@ -27,12 +27,13 @@ RUN pip install --no-cache-dir \
 COPY __init__.py sn21_scorer.py sn21_features.py sn21_features_v2.py sn21_neural_numpy.py miner_entrypoint.py /app/
 COPY models/sn21_champion_bundle.pkl /app/models/sn21_champion_bundle.pkl
 
-# Mechanical build-time provenance gate: refuse to package stale v1 or misconfigured bundles
+# Mechanical build-time provenance gate: refuse to package stale v1/v3.1 or misconfigured bundles
 RUN python -c "import joblib; b=joblib.load('/app/models/sn21_champion_bundle.pkl'); \
 assert b.get('format_version')=='sn21_champion_v2', f'Stale format_version: {b.get(\"format_version\")}'; \
 assert 'v9' in (b.get('trained_slices') or []), f'Missing v9 slice: {b.get(\"trained_slices\")}'; \
 assert (b.get('cal_params') or {}).get('count_optimal_policy', {}).get('enabled') is True, 'QW1 count_optimal_policy disabled'; \
 assert b.get('skip_unscored_aux_heads') is True, 'QW2 unscored aux heads not disabled'; \
-print('SN21 provenance gate OK:', b.get('selected_champion'), 'n_train=', b.get('n_train_episodes'))"
+assert len(b.get('tabm_states') or []) >= 5 and isinstance(b.get('gm_stack_cfg'), dict), 'v3.2 TabM-PLR stack missing'; \
+print('SN21 provenance gate OK:', b.get('selected_champion'), 'n_train=', b.get('n_train_episodes'), 'tabm_seeds=', len(b.get('tabm_states')))"
 
 ENTRYPOINT ["python", "-u", "/app/miner_entrypoint.py"]

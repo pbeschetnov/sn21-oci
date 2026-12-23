@@ -289,6 +289,11 @@ def _softplus(x: np.ndarray) -> np.ndarray:
     return np.log1p(np.exp(-np.abs(z))) + np.maximum(x, 0.0)
 
 
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    z = np.clip(x, -40.0, 40.0)
+    return 1.0 / (1.0 + np.exp(-z))
+
+
 def _layer_norm(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float = 1e-5) -> np.ndarray:
     mu = x.mean(axis=-1, keepdims=True)
     var = ((x - mu) ** 2).mean(axis=-1, keepdims=True)
@@ -450,6 +455,122 @@ def forward_meta_stacker_numpy(
     return out.astype(np.float32)
 
 
+def extract_s60_summary_features(x_seq60: np.ndarray) -> np.ndarray:
+    """Deterministic causal `(N, 36)` summary statistics from `(N, 6, 60)` pre-window sequences (`Train == Serve`)."""
+    s = np.asarray(x_seq60, dtype=np.float32)
+    f_l3 = s[:, :, -3:].mean(axis=2)
+    f_l7 = s[:, :, -7:].mean(axis=2)
+    f_l14 = s[:, :, -14:].mean(axis=2)
+    f_l28 = s[:, :, -28:].mean(axis=2)
+    f_m60 = s.mean(axis=2)
+    f_std28 = s[:, :, -28:].std(axis=2)
+    out = np.concatenate([f_l3, f_l7, f_l14, f_l28, f_m60, f_std28], axis=1)
+    return np.nan_to_num(out, nan=0.0, posinf=5.0, neginf=-5.0).astype(np.float32)
+
+
+def forward_tabm_plr_numpy(
+    x_tab: np.ndarray,
+    x_seq60: np.ndarray,
+    state: Mapping[str, np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """100% Pure-NumPy deterministic inference for ICLR 2025 `TabM (k=16)` BatchEnsemble + Periodic Embeddings (`PLR`)
+    + Jane Street Multi-Task Heads (`Train == Serve`, <2e-6 Torch parity, <1 ms/ep CPU, zero PyTorch runtime).
+
+    Returns:
+      - `q_pred`: `(N, 3, 3, 3)` `[horizon, metric, (p10, p50, p90)]` averaged over `k` members
+      - `dir_prob`: `(N, 3)` averaged `P(y_eff > 0)` over `k` members
+      - `scale_pred`: `(N, 3, 3)` averaged heteroscedastic residual scale `exp(log_scale) - 0.02`
+    """
+    x_full = np.concatenate([x_tab.astype(np.float32), extract_s60_summary_features(x_seq60)], axis=1)
+    z = (x_full - state["in_med"]) / state["in_scale"]
+    xn = np.clip(np.arcsinh(z / 2.5) * 2.5, -6.0, 6.0).astype(np.float32)
+    n = xn.shape[0]
+
+    ang = (2.0 * math.pi) * xn[:, :, None] * state["plr_freqs"][None, :, :]
+    sc = np.concatenate([np.sin(ang), np.cos(ang)], axis=-1).astype(np.float32)
+    emb = np.matmul(sc.transpose(1, 0, 2), state["plr_w"]).transpose(1, 0, 2) + state["plr_b"][None, :, :]
+    emb = _silu(emb).reshape(n, -1)
+    inp = np.concatenate([xn, emb], axis=1).astype(np.float32)
+
+    h = np.matmul(inp[:, None, :] * state["R1"][None, :, :], state["W1"].T) * state["S1"][None, :, :] + state["b1"]
+    h = _silu(_layer_norm(h, state["ln1.weight"], state["ln1.bias"]))
+
+    for li in (2, 3):
+        r = (
+            np.matmul(h * state[f"R{li}"][None, :, :], state[f"W{li}"].T) * state[f"S{li}"][None, :, :]
+            + state[f"b{li}"]
+        )
+        r = _silu(_layer_norm(r, state[f"ln{li}.weight"], state[f"ln{li}.bias"]))
+        h = h + r
+
+    h_out = _layer_norm(h, state["out_ln.weight"], state["out_ln.bias"])
+    raw = np.matmul(h_out.transpose(1, 0, 2), state["head_w"]).transpose(1, 0, 2) + state["head_b"][None, :, :]
+
+    q_raw = raw[:, :, :27].reshape(n, -1, 3, 3, 3)
+    p50 = 2.5 * np.tanh(q_raw[..., 1] / 2.5)
+    sp_lo = _softplus(q_raw[..., 0]) + 0.015
+    sp_hi = _softplus(q_raw[..., 2]) + 0.015
+    q_pred = np.stack([p50 - sp_lo, p50, p50 + sp_hi], axis=-1).mean(axis=1).astype(np.float32)
+
+    dir_prob = _sigmoid(raw[:, :, 27:30]).mean(axis=1).astype(np.float32)
+    log_sc = np.clip(raw[:, :, 30:39].reshape(n, -1, 3, 3), -4.0, 2.5)
+    scale_pred = np.maximum(np.exp(log_sc) - 0.02, 0.005).mean(axis=1).astype(np.float32)
+    return q_pred, dir_prob, scale_pred
+
+
+def _enforce_monotone_bounds_np(preds: np.ndarray, min_width: float = 0.02) -> np.ndarray:
+    """Sort `[p10, p50, p90]`, clamp cost/conv >= -1.0, and guarantee `p90 - p10 >= min_width` (`Train == Serve`)."""
+    out = np.sort(np.asarray(preds, dtype=np.float64), axis=-1)
+    for mi in (0, 1):
+        out[..., mi, 0] = np.maximum(out[..., mi, 0], -1.0)
+        out[..., mi, 1] = np.maximum(out[..., mi, 1], out[..., mi, 0])
+        out[..., mi, 2] = np.maximum(out[..., mi, 2], out[..., mi, 1])
+    narrow = (out[..., 2] - out[..., 0]) < min_width
+    if np.any(narrow):
+        mid = out[..., 1]
+        half = 0.55 * min_width
+        out[..., 0] = np.where(narrow, mid - half, out[..., 0])
+        out[..., 2] = np.where(narrow, mid + half, out[..., 2])
+        for mi in (0, 1):
+            below = out[..., mi, 0] < -1.0
+            if np.any(below):
+                out[..., mi, 0] = np.where(below, -1.0, out[..., mi, 0])
+                out[..., mi, 1] = np.maximum(out[..., mi, 1], out[..., mi, 0])
+                out[..., mi, 2] = np.where(
+                    below,
+                    np.maximum(out[..., mi, 2], np.maximum(out[..., mi, 1], out[..., mi, 0] + min_width)),
+                    out[..., mi, 2],
+                )
+    return np.round(out, 6).astype(np.float64)
+
+
+def combine_gm_stack_numpy(
+    components: Mapping[str, np.ndarray],
+    stack_cfg: Mapping[str, Any],
+) -> np.ndarray:
+    """Single shared pure-NumPy kernel combining named base/GM quantile tensors (`(N, 3, 3, 3)`)
+    via pre-cutoff Hill-Climbing simplex weights (`global` or `decomposed` p50/width) with strict
+    monotonicity & `cost/conv >= -1.0` bounds (`Backtest == Live`).
+    """
+    mode = str(stack_cfg["mode"])
+    names = list(stack_cfg["names"])
+    arrs = [_enforce_monotone_bounds_np(components[nm]) for nm in names]
+    if mode == "global":
+        w = [float(x) for x in stack_cfg["weights"]]
+        out = sum(w[i] * arrs[i] for i in range(len(names)) if w[i] > 0.0)
+    elif mode == "decomposed":
+        wp = [float(x) for x in stack_cfg["weights_p50"]]
+        ww = [float(x) for x in stack_cfg["weights_width"]]
+        p50 = sum(wp[i] * arrs[i][..., 1] for i in range(len(names)) if wp[i] > 0.0)
+        lo = sum(ww[i] * np.maximum(arrs[i][..., 1] - arrs[i][..., 0], 0.01) for i in range(len(names)) if ww[i] > 0.0)
+        hi = sum(ww[i] * np.maximum(arrs[i][..., 2] - arrs[i][..., 1], 0.01) for i in range(len(names)) if ww[i] > 0.0)
+        out = np.stack([p50 - lo, p50, p50 + hi], axis=-1)
+    else:
+        raise ValueError(f"Unsupported gm_stack mode: {mode}")
+
+    return _enforce_monotone_bounds_np(out).astype(np.float32)
+
+
 def forward_score_net_numpy(
     x_tab: np.ndarray, x_seq: np.ndarray, state: Mapping[str, np.ndarray]
 ) -> np.ndarray:
@@ -527,6 +648,7 @@ def apply_decision_calibration(
     cal_params: Mapping[str, Any],
     exp_conv_by_h: np.ndarray | None = None,
     is_pause: np.ndarray | None = None,
+    qw1_raw_conv_p50_override: np.ndarray | None = None,
 ) -> np.ndarray:
     """Apply OOF-fitted score-optimal conformal spread/median calibration (optionally
     regime-split between `E_h < 3.0` and `E_h >= 3.0`), efficiency directional deadband
@@ -608,7 +730,11 @@ def apply_decision_calibration(
             e_h = np.asarray(exp_conv_by_h[:, hi], dtype=np.float64)
             count_mask = (e_h > 0.0) & (e_h < 3.0)
             if np.any(count_mask):
-                raw_conv_p50 = raw_in[count_mask, hi, 1, 1]
+                raw_conv_p50 = (
+                    np.asarray(qw1_raw_conv_p50_override, dtype=np.float64)[count_mask, hi]
+                    if qw1_raw_conv_p50_override is not None
+                    else raw_in[count_mask, hi, 1, 1]
+                )
                 cost_p50 = out[count_mask, hi, 0, 1]
                 lam_ratio = compute_count_lambda_ratio(e_h[count_mask], raw_conv_p50, cost_p50, count_pol)
                 pi_hat = estimate_structural_zero_prob(

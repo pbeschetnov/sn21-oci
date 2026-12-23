@@ -41,9 +41,11 @@ from sn21_features_v2 import CausalTargetEncoderV2, extract_v2_features
 from sn21_neural_numpy import (
     apply_decision_calibration,
     build_meta_stack_features,
+    combine_gm_stack_numpy,
     forward_meta_stacker_numpy,
     forward_score_net_numpy,
     forward_score_net_v2_numpy,
+    forward_tabm_plr_numpy,
 )
 from sn21_scorer import METRICS
 
@@ -97,6 +99,13 @@ class SN21ChampionPredictor:
         self.nn_states: list[dict[str, np.ndarray]] = bundle["nn_states"]
         self.meta_states: list[dict[str, np.ndarray]] = list(bundle.get("meta_states") or [])
         self.w_meta: float = float(bundle.get("w_meta", 0.0))
+        # Optional v3.2 Kaggle GM components (pure-NumPy TabM-PLR + Recency LGB + Hill-Climb stack)
+        self.tabm_states: list[dict[str, np.ndarray]] = list(bundle.get("tabm_states") or [])
+        self.tabm_rec_states: list[dict[str, np.ndarray]] = list(bundle.get("tabm_rec_states") or [])
+        self.lgb_rec_models: dict[str, Any] = dict(bundle.get("lgb_rec_models") or {})
+        self.gm_stack_cfg: dict[str, Any] | None = bundle.get("gm_stack_cfg")
+        self.w_dir_tabm: float = float(bundle.get("w_dir_tabm", 0.0))
+        self.preserve_v31_qw1_conv_anchor: bool = bool(bundle.get("preserve_v31_qw1_conv_anchor", False))
         self.dir_models: dict[int, Any] = bundle["dir_models"]
         self.dir_iso: dict[int, Any] = bundle["dir_iso"]
         # QW2: 6 unscored `goal_miss` / `instability` heads are NOT scored by upstream
@@ -123,6 +132,10 @@ class SN21ChampionPredictor:
         for k, m in self.lgb_models.items():
             m.set_params(n_jobs=1)
             self._lgb_boosters[k] = getattr(m, "_Booster", None)
+        self._lgb_rec_boosters: dict[str, Any] = {}
+        for k, m in self.lgb_rec_models.items():
+            m.set_params(n_jobs=1)
+            self._lgb_rec_boosters[k] = getattr(m, "_Booster", None)
         self._xgb_boosters: dict[str, Any] = {}
         for k, m in self.xgb_models.items():
             m.set_params(device="cpu", n_jobs=1)
@@ -229,6 +242,7 @@ class SN21ChampionPredictor:
 
         # Optional v2 Layer-2 Joint Cross-Horizon / Cross-Metric Meta-Stacker
         p_pre_cal = p_blend
+        p_meta = p_blend
         if self.meta_states and self.w_meta > 0.0:
             r_ctx = extract_regime_context_from_meta(meta).reshape(1, -1)
             mx = build_meta_stack_features(p_lgb, p_xgb, p_cb, p_nn, p_blend, dir_p, exp_conv, r_ctx)
@@ -236,8 +250,60 @@ class SN21ChampionPredictor:
             p_meta = np.mean(meta_outs, axis=0)
             p_pre_cal = (1.0 - self.w_meta) * p_blend + self.w_meta * p_meta
 
+        # Optional v3.2 Kaggle GM stack (TabM-PLR + Recency specialists + Hill-Climbing)
+        dir_for_cal = dir_p
+        qw1_conv_override = None
+        if self.gm_stack_cfg:
+            p_v31_anchor = p_pre_cal
+            comp_map: dict[str, np.ndarray] = {
+                "LGB_CTRL": p_lgb,
+                "XGB_CTRL": p_xgb,
+                "CB_CTRL": p_cb,
+                "ScoreNetV2_CTRL": p_nn,
+                "MetaStack_CTRL": p_meta,
+                "V31_PRE_CAL": p_v31_anchor,
+            }
+            if self.tabm_states:
+                t_qs, t_ds = [], []
+                for st in self.tabm_states:
+                    tq, td, _ = forward_tabm_plr_numpy(x_rich, x_seq, st)
+                    t_qs.append(tq)
+                    t_ds.append(td)
+                comp_map["GM2_TabM_PLR"] = np.mean(t_qs, axis=0)
+                if self.w_dir_tabm > 0.0:
+                    d_tabm = np.mean(t_ds, axis=0)
+                    dir_for_cal = np.clip(
+                        (1.0 - self.w_dir_tabm) * dir_p + self.w_dir_tabm * d_tabm, 0.01, 0.99
+                    ).astype(np.float32)
+            if self.tabm_rec_states:
+                tr_qs = [forward_tabm_plr_numpy(x_rich, x_seq, st)[0] for st in self.tabm_rec_states]
+                comp_map["GM3_TabM_Rec"] = np.mean(tr_qs, axis=0)
+            if self.lgb_rec_models:
+                p_lgb_rec = np.zeros((1, 3, 3, 3), dtype=np.float32)
+                for hi in range(3):
+                    for mi in range(3):
+                        for qi in range(3):
+                            key_hmq = f"{hi}_{mi}_{qi}"
+                            lbr = self._lgb_rec_boosters.get(key_hmq)
+                            if lbr is not None:
+                                p_lgb_rec[0, hi, mi, qi] = float(
+                                    lbr.predict(x_rich_f64, num_threads=1, validate_features=False)[0]
+                                )
+                            else:
+                                p_lgb_rec[0, hi, mi, qi] = float(self.lgb_rec_models[key_hmq].predict(x_rich_f64)[0])
+                comp_map["GM3_LGB_Rec"] = p_lgb_rec
+
+            p_pre_cal = combine_gm_stack_numpy(comp_map, self.gm_stack_cfg)
+            if self.preserve_v31_qw1_conv_anchor:
+                qw1_conv_override = p_v31_anchor[:, :, 1, 1]
+
         p_final = apply_decision_calibration(
-            p_pre_cal, dir_p, self.cal_params, exp_conv, is_pause=is_pause
+            p_pre_cal,
+            dir_for_cal,
+            self.cal_params,
+            exp_conv,
+            is_pause=is_pause,
+            qw1_raw_conv_p50_override=qw1_conv_override,
         )[0]
 
         horizons_out: dict[str, Any] = {}
