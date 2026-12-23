@@ -1,0 +1,131 @@
+name: Build and Push SN21 OCI Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag containing sn21_champion_bundle.pkl"
+        required: true
+        type: string
+      bundle_sha256:
+        description: "Expected SHA-256 of sn21_champion_bundle.pkl"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-verify-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout runtime
+        uses: actions/checkout@v4
+
+      - name: Download bundle from GitHub Release and verify SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p models
+          gh release download "${{ inputs.release_tag }}"             -R "${{ github.repository }}"             -p "sn21_champion_bundle.pkl"             -D models --clobber
+          ACTUAL_SHA=$(sha256sum models/sn21_champion_bundle.pkl | awk '{print $1}')
+          echo "Expected SHA256: ${{ inputs.bundle_sha256 }}"
+          echo "Actual   SHA256: ${ACTUAL_SHA}"
+          if [ "${ACTUAL_SHA}" != "${{ inputs.bundle_sha256 }}" ]; then
+            echo "BUNDLE SHA256 MISMATCH!" >&2
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build local linux/amd64 image for pre-push contract test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: sn21-ci-test:local
+
+      - name: Run MINER_MODEL_SPEC offline read-only determinism smoke test
+        run: |
+          docker run --rm -i --network=none --memory=3g --read-only sn21-ci-test:local < smoke_episodes.jsonl > /tmp/run1.jsonl
+          docker run --rm -i --network=none --memory=3g --read-only sn21-ci-test:local < smoke_episodes.jsonl > /tmp/run2.jsonl
+          diff -u /tmp/run1.jsonl /tmp/run2.jsonl
+          python3 - << 'PY'
+          import json
+          lines = [json.loads(l) for l in open('/tmp/run1.jsonl', encoding='utf-8').read().splitlines() if l.strip()]
+          assert len(lines) == 2, f"Expected 2 lines, got {len(lines)}"
+          expected_ids = ["ci-smoke-large-001", "ci-smoke-small-002"]
+          assert [r["episode_id"] for r in lines] == expected_ids
+          for r in lines:
+              h = r["horizons"]
+              for hk in ("7", "14", "28"):
+                  assert hk in h, f"Missing horizon {hk}"
+                  hb = h[hk]
+                  for m in ("cost_delta_pct", "conversions_delta_pct", "efficiency_delta_pct"):
+                      q = hb[m]
+                      assert q["p10"] <= q["p50"] <= q["p90"], f"Non-monotone {m}: {q}"
+                      assert (q["p90"] - q["p10"]) >= 0.02 - 1e-6, f"Collapsed interval {m}: {q}"
+                  assert 0.0 <= hb["goal_miss_probability"] <= 1.0
+                  assert 0.0 <= hb["instability_risk"] <= 1.0
+          print("IN_CONTAINER_SMOKE_TEST_PASS:", lines[0]["horizons"]["7"]["conversions_delta_pct"], "vs", lines[1]["horizons"]["7"]["conversions_delta_pct"])
+          PY
+
+      - name: Push linux/amd64 image to GHCR and capture exact manifest digest
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ inputs.release_tag }}
+            ghcr.io/${{ github.repository }}:latest
+
+      - name: Emit digest artifact
+        env:
+          GH_REPO: ${{ github.repository }}
+          REL_TAG: ${{ inputs.release_tag }}
+          BUNDLE_SHA: ${{ inputs.bundle_sha256 }}
+          PUSH_DIGEST: ${{ steps.push.outputs.digest }}
+          RUN_ID: ${{ github.run_id }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          mkdir -p out_meta
+          python3 - << 'PY'
+          import json, os
+          repo_lower = os.environ["GH_REPO"].lower()
+          digest = os.environ["PUSH_DIGEST"].strip()
+          assert digest.startswith("sha256:") and len(digest) == 71, f"Bad digest: {digest!r}"
+          image_ref = f"ghcr.io/{repo_lower}@{digest}"
+          print(f"PUBLISHED_IMAGE_REF={image_ref}")
+          doc = {
+              "repo": f"ghcr.io/{repo_lower}",
+              "release_tag": os.environ["REL_TAG"],
+              "bundle_sha256": os.environ["BUNDLE_SHA"],
+              "digest": digest,
+              "image_ref": image_ref,
+              "run_id": os.environ["RUN_ID"],
+              "run_url": f"{os.environ['SERVER_URL']}/{os.environ['GH_REPO']}/actions/runs/{os.environ['RUN_ID']}",
+          }
+          with open("out_meta/digest.json", "w", encoding="utf-8") as f:
+              json.dump(doc, f, indent=2)
+          PY
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: published-digest
+          path: out_meta/digest.json
+          retention-days: 30
