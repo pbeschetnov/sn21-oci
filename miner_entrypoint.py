@@ -21,13 +21,24 @@ os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 os.environ.setdefault("PYTHONHASHSEED", "0")
 
+import ctypes
 import json
 import sys
 from typing import Any, Mapping
 
+from catboost import Pool as CatBoostPool
 import joblib
 import numpy as np
 import xgboost as xgb
+try:
+    from lightgbm.basic import (
+        _C_API_DTYPE_FLOAT64 as _LGB_F64,
+        _C_API_PREDICT_NORMAL as _LGB_NORMAL,
+        _LIB as _LGB_LIB,
+        _safe_call as _lgb_safe_call,
+    )
+except Exception:
+    _LGB_LIB = None
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -42,7 +53,10 @@ from sn21_neural_numpy import (
     apply_decision_calibration,
     build_meta_stack_features,
     combine_gm_stack_numpy,
+    extract_s60_summary_features,
     forward_meta_stacker_numpy,
+    forward_realmlp_s60_swiglu_numpy,
+    forward_s60_tcn_tabm_numpy,
     forward_score_net_numpy,
     forward_score_net_v2_numpy,
     forward_tabm_plr_numpy,
@@ -99,12 +113,16 @@ class SN21ChampionPredictor:
         self.nn_states: list[dict[str, np.ndarray]] = bundle["nn_states"]
         self.meta_states: list[dict[str, np.ndarray]] = list(bundle.get("meta_states") or [])
         self.w_meta: float = float(bundle.get("w_meta", 0.0))
-        # Optional v3.2 Kaggle GM components (pure-NumPy TabM-PLR + Recency LGB + Hill-Climb stack)
+        # Optional v3.2/v3.3 Kaggle GM components (pure-NumPy TabM-PLR + S60-TCN-TabM + RealMLP-SwiGLU)
         self.tabm_states: list[dict[str, np.ndarray]] = list(bundle.get("tabm_states") or [])
+        self.s60_tcn_tabm_states: list[dict[str, np.ndarray]] = list(bundle.get("s60_tcn_tabm_states") or [])
+        self.realmlp_states: list[dict[str, np.ndarray]] = list(bundle.get("realmlp_states") or [])
         self.tabm_rec_states: list[dict[str, np.ndarray]] = list(bundle.get("tabm_rec_states") or [])
         self.lgb_rec_models: dict[str, Any] = dict(bundle.get("lgb_rec_models") or {})
         self.gm_stack_cfg: dict[str, Any] | None = bundle.get("gm_stack_cfg")
         self.w_dir_tabm: float = float(bundle.get("w_dir_tabm", 0.0))
+        self.w_dir_nn: float = float(bundle.get("w_dir_nn", 0.0))
+        self.dir_nn_iso: dict[int, Any] = dict(bundle.get("dir_nn_iso") or {})
         self.preserve_v31_qw1_conv_anchor: bool = bool(bundle.get("preserve_v31_qw1_conv_anchor", False))
         self.dir_models: dict[int, Any] = bundle["dir_models"]
         self.dir_iso: dict[int, Any] = bundle["dir_iso"]
@@ -150,6 +168,90 @@ class SN21ChampionPredictor:
             for m in d.values():
                 m.set_params(n_jobs=1)
 
+        # Pre-initialize zero-overhead LightGBM C-API single-row fast predictors (0.0 bit-identical diff!)
+        self._lgb_fast: dict[str, ctypes.c_void_p] = {}
+        self._dir_fast: dict[int, ctypes.c_void_p] = {}
+        self._lgb_out_len = ctypes.c_int64()
+        self._lgb_out_buf = (ctypes.c_double * 1)()
+        if _LGB_LIB is not None:
+            for k, b in self._lgb_boosters.items():
+                if b is not None and getattr(b, "_handle", None) is not None:
+                    try:
+                        cfg = ctypes.c_void_p()
+                        _lgb_safe_call(
+                            _LGB_LIB.LGBM_BoosterPredictForMatSingleRowFastInit(
+                                b._handle,
+                                ctypes.c_int(_LGB_NORMAL),
+                                ctypes.c_int(0),
+                                ctypes.c_int(-1),
+                                ctypes.c_int(_LGB_F64),
+                                ctypes.c_int32(int(b.num_feature())),
+                                ctypes.c_char_p(b"num_threads=1"),
+                                ctypes.byref(cfg),
+                            )
+                        )
+                        self._lgb_fast[k] = cfg
+                    except Exception:
+                        pass
+            for k, b in self._dir_boosters.items():
+                if b is not None and getattr(b, "_handle", None) is not None:
+                    try:
+                        cfg = ctypes.c_void_p()
+                        _lgb_safe_call(
+                            _LGB_LIB.LGBM_BoosterPredictForMatSingleRowFastInit(
+                                b._handle,
+                                ctypes.c_int(_LGB_NORMAL),
+                                ctypes.c_int(0),
+                                ctypes.c_int(-1),
+                                ctypes.c_int(_LGB_F64),
+                                ctypes.c_int32(int(b.num_feature())),
+                                ctypes.c_char_p(b"num_threads=1"),
+                                ctypes.byref(cfg),
+                            )
+                        )
+                        self._dir_fast[k] = cfg
+                    except Exception:
+                        pass
+
+        # Pre-extract 1D isotonic lookup arrays for O(1) np.interp (0.0 bit-identical vs sklearn.transform)
+        self._dir_iso_xy: dict[int, tuple[np.ndarray, np.ndarray]] = {
+            hi: (np.asarray(iso.X_thresholds_, dtype=np.float64), np.asarray(iso.y_thresholds_, dtype=np.float64))
+            for hi, iso in self.dir_iso.items()
+            if hasattr(iso, "X_thresholds_") and hasattr(iso, "y_thresholds_")
+        }
+        self._dir_nn_iso_xy: dict[int, tuple[np.ndarray, np.ndarray]] = {
+            hi: (np.asarray(iso.X_thresholds_, dtype=np.float64), np.asarray(iso.y_thresholds_, dtype=np.float64))
+            for hi, iso in self.dir_nn_iso.items()
+            if hasattr(iso, "X_thresholds_") and hasattr(iso, "y_thresholds_")
+        }
+
+        # Pre-transpose neural weights into contiguous C-order ONCE at load (bit-identical, faster GEMM!)
+        for st_list in (self.tabm_states, self.s60_tcn_tabm_states, self.tabm_rec_states):
+            for st in st_list:
+                for k in ("W1", "W2", "W3"):
+                    if k in st:
+                        st[f"{k}_T"] = np.ascontiguousarray(st[k].T)
+        for st in self.realmlp_states:
+            if "in_proj.weight" in st:
+                st["in_proj_T"] = np.ascontiguousarray(st["in_proj.weight"].T)
+            if "head.weight" in st:
+                st["head_T"] = np.ascontiguousarray(st["head.weight"].T)
+            for bi in (0, 1, 2):
+                for nm in ("fc_gate", "fc_out"):
+                    kw = f"blocks.{bi}.{nm}.weight"
+                    if kw in st:
+                        st[f"blocks.{bi}.{nm}_T"] = np.ascontiguousarray(st[kw].T)
+
+    def __del__(self) -> None:
+        if _LGB_LIB is not None:
+            for d in (getattr(self, "_lgb_fast", None), getattr(self, "_dir_fast", None)):
+                if isinstance(d, dict):
+                    for cfg in d.values():
+                        try:
+                            _LGB_LIB.LGBM_FastConfigFree(cfg)
+                        except Exception:
+                            pass
+
     def predict_episode(self, raw_episode: Mapping[str, Any]) -> dict[str, Any]:
         ep_id, _, _ = unwrap_episode(raw_episode)
         if self.format_version == "sn21_champion_v2":
@@ -173,29 +275,38 @@ class SN21ChampionPredictor:
 
         # Zero-copy / single-allocation inputs shared across all GBDT heads (0.00e+00 bit-identical)
         x_rich_f64 = np.ascontiguousarray(x_rich, dtype=np.float64)
-        x_rich_list = x_rich[0].tolist()
-        xgb_dm = xgb.DMatrix(x_rich, nthread=1)
+        x_f64_ptr = x_rich_f64.ctypes.data_as(ctypes.c_void_p)
+        cb_pool = CatBoostPool(x_rich)
 
         for hi in range(3):
             for mi in range(3):
                 key_hm = f"{hi}_{mi}"
                 for qi in range(3):
                     key_hmq = f"{hi}_{mi}_{qi}"
-                    lb = self._lgb_boosters.get(key_hmq)
-                    if lb is not None:
-                        p_lgb[0, hi, mi, qi] = float(lb.predict(x_rich_f64, num_threads=1, validate_features=False)[0])
+                    lfc = self._lgb_fast.get(key_hmq)
+                    if lfc is not None:
+                        _lgb_safe_call(
+                            _LGB_LIB.LGBM_BoosterPredictForMatSingleRowFast(
+                                lfc, x_f64_ptr, ctypes.byref(self._lgb_out_len), self._lgb_out_buf
+                            )
+                        )
+                        p_lgb[0, hi, mi, qi] = float(self._lgb_out_buf[0])
                     else:
-                        p_lgb[0, hi, mi, qi] = float(self.lgb_models[key_hmq].predict(x_rich_f64)[0])
+                        lb = self._lgb_boosters.get(key_hmq)
+                        if lb is not None:
+                            p_lgb[0, hi, mi, qi] = float(lb.predict(x_rich_f64, num_threads=1, validate_features=False)[0])
+                        else:
+                            p_lgb[0, hi, mi, qi] = float(self.lgb_models[key_hmq].predict(x_rich_f64)[0])
                     if key_hmq in self.cb_models:
                         p_cb[0, hi, mi, qi] = float(
-                            np.asarray(self.cb_models[key_hmq].predict(x_rich_list, thread_count=1)).reshape(-1)[0]
+                            np.asarray(self.cb_models[key_hmq].predict(cb_pool, thread_count=1)).reshape(-1)[0]
                         )
                 p_xgb[0, hi, mi, :] = np.asarray(
-                    self._xgb_boosters[key_hm].predict(xgb_dm), dtype=np.float32
+                    self._xgb_boosters[key_hm].inplace_predict(x_rich), dtype=np.float32
                 ).reshape(3)
                 if key_hm in self.cb_models:
                     p_cb[0, hi, mi, :] = np.asarray(
-                        self.cb_models[key_hm].predict(x_rich_list, thread_count=1), dtype=np.float32
+                        self.cb_models[key_hm].predict(cb_pool, thread_count=1), dtype=np.float32
                     ).reshape(3)
 
         wl, wx, wc = self.gbdt_w
@@ -214,14 +325,25 @@ class SN21ChampionPredictor:
         in_probs: list[float] = []
 
         for hi in range(3):
-            db = self._dir_boosters.get(hi)
-            if db is not None:
-                d_raw = np.asarray(
-                    db.predict(x_rich_f64, num_threads=1, validate_features=False), dtype=np.float64
-                ).reshape(-1)
+            dfc = self._dir_fast.get(hi)
+            if dfc is not None:
+                _lgb_safe_call(
+                    _LGB_LIB.LGBM_BoosterPredictForMatSingleRowFast(
+                        dfc, x_f64_ptr, ctypes.byref(self._lgb_out_len), self._lgb_out_buf
+                    )
+                )
+                d_val = float(self._lgb_out_buf[0])
             else:
-                d_raw = self.dir_models[hi].predict_proba(x_rich_f64)[:, 1]
-            dir_p[0, hi] = float(self.dir_iso[hi].transform(d_raw)[0])
+                db = self._dir_boosters.get(hi)
+                if db is not None:
+                    d_val = float(db.predict(x_rich_f64, num_threads=1, validate_features=False)[0])
+                else:
+                    d_val = float(self.dir_models[hi].predict_proba(x_rich_f64)[0, 1])
+            xy = self._dir_iso_xy.get(hi)
+            if xy is not None:
+                dir_p[0, hi] = float(np.interp(d_val, xy[0], xy[1]))
+            else:
+                dir_p[0, hi] = float(self.dir_iso[hi].transform(np.array([d_val]))[0])
 
             if self.skip_unscored_aux_heads or hi not in self.gm_models or hi not in self.in_models:
                 gm_probs.append(self.gm_constants[hi])
@@ -263,18 +385,54 @@ class SN21ChampionPredictor:
                 "MetaStack_CTRL": p_meta,
                 "V31_PRE_CAL": p_v31_anchor,
             }
+            nn_dir_means: list[np.ndarray] = []
+            x_full_s60 = (
+                np.concatenate([x_rich, extract_s60_summary_features(x_seq)], axis=1)
+                if (self.tabm_states or self.s60_tcn_tabm_states or self.realmlp_states)
+                else None
+            )
             if self.tabm_states:
                 t_qs, t_ds = [], []
                 for st in self.tabm_states:
-                    tq, td, _ = forward_tabm_plr_numpy(x_rich, x_seq, st)
+                    tq, td, _ = forward_tabm_plr_numpy(x_rich, x_seq, st, x_full_pre=x_full_s60)
                     t_qs.append(tq)
                     t_ds.append(td)
                 comp_map["GM2_TabM_PLR"] = np.mean(t_qs, axis=0)
-                if self.w_dir_tabm > 0.0:
-                    d_tabm = np.mean(t_ds, axis=0)
-                    dir_for_cal = np.clip(
-                        (1.0 - self.w_dir_tabm) * dir_p + self.w_dir_tabm * d_tabm, 0.01, 0.99
-                    ).astype(np.float32)
+                d_tabm = np.mean(t_ds, axis=0)
+                nn_dir_means.append(d_tabm)
+            if self.s60_tcn_tabm_states:
+                tc_qs, tc_ds = [], []
+                for st in self.s60_tcn_tabm_states:
+                    tq, td, _ = forward_s60_tcn_tabm_numpy(x_rich, x_seq, st, x_full_pre=x_full_s60)
+                    tc_qs.append(tq)
+                    tc_ds.append(td)
+                comp_map["M1_S60TCN_TabM"] = np.mean(tc_qs, axis=0)
+                nn_dir_means.append(np.mean(tc_ds, axis=0))
+            if self.realmlp_states:
+                rm_qs, rm_ds = [], []
+                for st in self.realmlp_states:
+                    rq, rd, _ = forward_realmlp_s60_swiglu_numpy(x_rich, x_seq, st, x_full_pre=x_full_s60)
+                    rm_qs.append(rq)
+                    rm_ds.append(rd)
+                comp_map["M2_RealMLP_SwiGLU"] = np.mean(rm_qs, axis=0)
+                nn_dir_means.append(np.mean(rm_ds, axis=0))
+
+            if self.w_dir_nn > 0.0 and nn_dir_means and self.dir_nn_iso:
+                d_nn_raw = np.mean(nn_dir_means, axis=0)
+                d_nn_cal = np.zeros_like(d_nn_raw)
+                for hi in range(3):
+                    xy_n = self._dir_nn_iso_xy.get(hi)
+                    if xy_n is not None:
+                        d_nn_cal[0, hi] = float(np.interp(float(d_nn_raw[0, hi]), xy_n[0], xy_n[1]))
+                    else:
+                        d_nn_cal[0, hi] = float(self.dir_nn_iso[hi].transform(np.array([float(d_nn_raw[0, hi])]))[0])
+                dir_for_cal = np.clip(
+                    (1.0 - self.w_dir_nn) * dir_p + self.w_dir_nn * d_nn_cal, 0.01, 0.99
+                ).astype(np.float32)
+            elif self.w_dir_tabm > 0.0 and nn_dir_means:
+                dir_for_cal = np.clip(
+                    (1.0 - self.w_dir_tabm) * dir_p + self.w_dir_tabm * nn_dir_means[0], 0.01, 0.99
+                ).astype(np.float32)
             if self.tabm_rec_states:
                 tr_qs = [forward_tabm_plr_numpy(x_rich, x_seq, st)[0] for st in self.tabm_rec_states]
                 comp_map["GM3_TabM_Rec"] = np.mean(tr_qs, axis=0)

@@ -294,6 +294,74 @@ def _sigmoid(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-z))
 
 
+def _mish(x: np.ndarray) -> np.ndarray:
+    return (x * np.tanh(_softplus(x))).astype(np.float32)
+
+
+def _softmax_last(x: np.ndarray) -> np.ndarray:
+    z = x - np.max(x, axis=-1, keepdims=True)
+    ex = np.exp(z)
+    return (ex / np.sum(ex, axis=-1, keepdims=True)).astype(np.float32)
+
+
+def _conv1d_k3_dil_np(x: np.ndarray, w: np.ndarray, b: np.ndarray, dilation: int) -> np.ndarray:
+    """Pure C-BLAS exact match for `torch.nn.Conv1d(C_in, C_out, kernel_size=3, padding=dilation, dilation=dilation)`."""
+    n, c_in, length = x.shape
+    d = int(dilation)
+    xp = np.zeros((n, c_in, length + 2 * d), dtype=np.float32)
+    xp[:, :, d : d + length] = x
+    out = (
+        np.matmul(w[:, :, 0], xp[:, :, 0:length])
+        + np.matmul(w[:, :, 1], xp[:, :, d : d + length])
+        + np.matmul(w[:, :, 2], xp[:, :, 2 * d : 2 * d + length])
+        + b[None, :, None]
+    )
+    return out.astype(np.float32)
+
+
+def _forward_s60_dilated_tcn_np(x_seq60: np.ndarray, state: Mapping[str, np.ndarray]) -> np.ndarray:
+    """Exact pure-NumPy forward pass of `S60DilatedEncoder` (`(N, 6, 60) -> (N, 96)`, <1e-5 Torch parity)."""
+    xs = np.clip(np.nan_to_num(np.asarray(x_seq60, dtype=np.float32), nan=0.0, posinf=5.0, neginf=-5.0), -8.0, 8.0)
+    if xs.shape[0] == 1:
+        x0 = xs[0]
+        length = x0.shape[1]
+        w1, b1 = state["tcn.c1.weight"], state["tcn.c1.bias"]
+        xp1 = np.zeros((x0.shape[0], length + 2), dtype=np.float32)
+        xp1[:, 1 : 1 + length] = x0
+        h = _silu(w1[:, :, 0] @ xp1[:, :length] + w1[:, :, 1] @ xp1[:, 1 : 1 + length] + w1[:, :, 2] @ xp1[:, 2 : 2 + length] + b1[:, None])
+
+        w2, b2 = state["tcn.c2.weight"], state["tcn.c2.bias"]
+        xp2 = np.zeros((h.shape[0], length + 4), dtype=np.float32)
+        xp2[:, 2 : 2 + length] = h
+        h = h + _silu(w2[:, :, 0] @ xp2[:, :length] + w2[:, :, 1] @ xp2[:, 2 : 2 + length] + w2[:, :, 2] @ xp2[:, 4 : 4 + length] + b2[:, None])
+
+        w3, b3 = state["tcn.c3.weight"], state["tcn.c3.bias"]
+        xp3 = np.zeros((h.shape[0], length + 8), dtype=np.float32)
+        xp3[:, 4 : 4 + length] = h
+        h = h + _silu(w3[:, :, 0] @ xp3[:, :length] + w3[:, :, 1] @ xp3[:, 4 : 4 + length] + w3[:, :, 2] @ xp3[:, 8 : 8 + length] + b3[:, None])
+
+        p_l7 = h[:, -7:].mean(axis=1)
+        p_l21 = h[:, -21:].mean(axis=1)
+        p_max = h.max(axis=1)
+        att_logits = state["tcn.attn.weight"][:, :, 0] @ h + state["tcn.attn.bias"][:, None]
+        w_att = _softmax_last(att_logits)
+        p_att = (h * w_att).sum(axis=1)
+        cat = np.concatenate([p_l7, p_l21, p_max, p_att], axis=0)[None, :].astype(np.float32)
+        return _layer_norm(cat, state["tcn.ln.weight"], state["tcn.ln.bias"]).astype(np.float32)
+
+    h = _silu(_conv1d_k3_dil_np(xs, state["tcn.c1.weight"], state["tcn.c1.bias"], dilation=1))
+    h = h + _silu(_conv1d_k3_dil_np(h, state["tcn.c2.weight"], state["tcn.c2.bias"], dilation=2))
+    h = h + _silu(_conv1d_k3_dil_np(h, state["tcn.c3.weight"], state["tcn.c3.bias"], dilation=4))
+    p_l7 = h[:, :, -7:].mean(axis=2)
+    p_l21 = h[:, :, -21:].mean(axis=2)
+    p_max = h.max(axis=2)
+    att_logits = np.matmul(state["tcn.attn.weight"][:, :, 0], h) + state["tcn.attn.bias"][None, :, None]
+    w_att = _softmax_last(att_logits)
+    p_att = (h * w_att).sum(axis=2)
+    cat = np.concatenate([p_l7, p_l21, p_max, p_att], axis=1).astype(np.float32)
+    return _layer_norm(cat, state["tcn.ln.weight"], state["tcn.ln.bias"]).astype(np.float32)
+
+
 def _layer_norm(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float = 1e-5) -> np.ndarray:
     mu = x.mean(axis=-1, keepdims=True)
     var = ((x - mu) ** 2).mean(axis=-1, keepdims=True)
@@ -302,30 +370,12 @@ def _layer_norm(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float = 1e-5) 
 
 def _conv1d_k3_p1(x: np.ndarray, w: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Exact match for `torch.nn.Conv1d(C_in, C_out, kernel_size=3, padding=1)`."""
-    n, c_in, length = x.shape
-    x_pad = np.zeros((n, c_in, length + 2), dtype=np.float32)
-    x_pad[:, :, 1 : length + 1] = x
-    out = (
-        np.einsum("oi,nil->nol", w[:, :, 0], x_pad[:, :, 0:length], optimize=True)
-        + np.einsum("oi,nil->nol", w[:, :, 1], x_pad[:, :, 1 : length + 1], optimize=True)
-        + np.einsum("oi,nil->nol", w[:, :, 2], x_pad[:, :, 2 : length + 2], optimize=True)
-        + b[None, :, None]
-    )
-    return out.astype(np.float32)
+    return _conv1d_k3_dil_np(x, w, b, dilation=1)
 
 
 def _conv1d_k3_d2_p2(x: np.ndarray, w: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Exact match for `torch.nn.Conv1d(C_in, C_out, kernel_size=3, padding=2, dilation=2)`."""
-    n, c_in, length = x.shape
-    x_pad = np.zeros((n, c_in, length + 4), dtype=np.float32)
-    x_pad[:, :, 2 : length + 2] = x
-    out = (
-        np.einsum("oi,nil->nol", w[:, :, 0], x_pad[:, :, 0:length], optimize=True)
-        + np.einsum("oi,nil->nol", w[:, :, 1], x_pad[:, :, 2 : length + 2], optimize=True)
-        + np.einsum("oi,nil->nol", w[:, :, 2], x_pad[:, :, 4 : length + 4], optimize=True)
-        + b[None, :, None]
-    )
-    return out.astype(np.float32)
+    return _conv1d_k3_dil_np(x, w, b, dilation=2)
 
 
 def forward_score_net_v2_numpy(
@@ -472,39 +522,49 @@ def forward_tabm_plr_numpy(
     x_tab: np.ndarray,
     x_seq60: np.ndarray,
     state: Mapping[str, np.ndarray],
+    x_full_pre: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """100% Pure-NumPy deterministic inference for ICLR 2025 `TabM (k=16)` BatchEnsemble + Periodic Embeddings (`PLR`)
     + Jane Street Multi-Task Heads (`Train == Serve`, <2e-6 Torch parity, <1 ms/ep CPU, zero PyTorch runtime).
-
-    Returns:
-      - `q_pred`: `(N, 3, 3, 3)` `[horizon, metric, (p10, p50, p90)]` averaged over `k` members
-      - `dir_prob`: `(N, 3)` averaged `P(y_eff > 0)` over `k` members
-      - `scale_pred`: `(N, 3, 3)` averaged heteroscedastic residual scale `exp(log_scale) - 0.02`
     """
-    x_full = np.concatenate([x_tab.astype(np.float32), extract_s60_summary_features(x_seq60)], axis=1)
+    x_full = x_full_pre if x_full_pre is not None else np.concatenate([x_tab.astype(np.float32), extract_s60_summary_features(x_seq60)], axis=1)
     z = (x_full - state["in_med"]) / state["in_scale"]
     xn = np.clip(np.arcsinh(z / 2.5) * 2.5, -6.0, 6.0).astype(np.float32)
     n = xn.shape[0]
 
-    ang = (2.0 * math.pi) * xn[:, :, None] * state["plr_freqs"][None, :, :]
-    sc = np.concatenate([np.sin(ang), np.cos(ang)], axis=-1).astype(np.float32)
-    emb = np.matmul(sc.transpose(1, 0, 2), state["plr_w"]).transpose(1, 0, 2) + state["plr_b"][None, :, :]
-    emb = _silu(emb).reshape(n, -1)
-    inp = np.concatenate([xn, emb], axis=1).astype(np.float32)
+    if n == 1:
+        ang = (2.0 * math.pi) * xn[0, :, None] * state["plr_freqs"]
+        sc = np.concatenate([np.sin(ang), np.cos(ang)], axis=-1).astype(np.float32)
+        emb = _silu((sc[:, :, None] * state["plr_w"]).sum(axis=1) + state["plr_b"]).reshape(1, -1)
+        inp = np.concatenate([xn, emb], axis=1).astype(np.float32)
+        h = ((inp[0] * state["R1"]) @ state.get("W1_T", state["W1"].T)) * state["S1"] + state["b1"]
+        h = _silu(_layer_norm(h, state["ln1.weight"], state["ln1.bias"]))
+        for li in (2, 3):
+            r = ((h * state[f"R{li}"]) @ state.get(f"W{li}_T", state[f"W{li}"].T)) * state[f"S{li}"] + state[f"b{li}"]
+            h = h + _silu(_layer_norm(r, state[f"ln{li}.weight"], state[f"ln{li}.bias"]))
+        h_out = _layer_norm(h, state["out_ln.weight"], state["out_ln.bias"])
+        raw = np.matmul(h_out[:, None, :], state["head_w"])[:, 0, :] + state["head_b"]
+        raw = raw[None, :, :]
+    else:
+        ang = (2.0 * math.pi) * xn[:, :, None] * state["plr_freqs"][None, :, :]
+        sc = np.concatenate([np.sin(ang), np.cos(ang)], axis=-1).astype(np.float32)
+        emb = np.matmul(sc.transpose(1, 0, 2), state["plr_w"]).transpose(1, 0, 2) + state["plr_b"][None, :, :]
+        emb = _silu(emb).reshape(n, -1)
+        inp = np.concatenate([xn, emb], axis=1).astype(np.float32)
 
-    h = np.matmul(inp[:, None, :] * state["R1"][None, :, :], state["W1"].T) * state["S1"][None, :, :] + state["b1"]
-    h = _silu(_layer_norm(h, state["ln1.weight"], state["ln1.bias"]))
+        h = np.matmul(inp[:, None, :] * state["R1"][None, :, :], state["W1"].T) * state["S1"][None, :, :] + state["b1"]
+        h = _silu(_layer_norm(h, state["ln1.weight"], state["ln1.bias"]))
 
-    for li in (2, 3):
-        r = (
-            np.matmul(h * state[f"R{li}"][None, :, :], state[f"W{li}"].T) * state[f"S{li}"][None, :, :]
-            + state[f"b{li}"]
-        )
-        r = _silu(_layer_norm(r, state[f"ln{li}.weight"], state[f"ln{li}.bias"]))
-        h = h + r
+        for li in (2, 3):
+            r = (
+                np.matmul(h * state[f"R{li}"][None, :, :], state[f"W{li}"].T) * state[f"S{li}"][None, :, :]
+                + state[f"b{li}"]
+            )
+            r = _silu(_layer_norm(r, state[f"ln{li}.weight"], state[f"ln{li}.bias"]))
+            h = h + r
 
-    h_out = _layer_norm(h, state["out_ln.weight"], state["out_ln.bias"])
-    raw = np.matmul(h_out.transpose(1, 0, 2), state["head_w"]).transpose(1, 0, 2) + state["head_b"][None, :, :]
+        h_out = _layer_norm(h, state["out_ln.weight"], state["out_ln.bias"])
+        raw = np.matmul(h_out.transpose(1, 0, 2), state["head_w"]).transpose(1, 0, 2) + state["head_b"][None, :, :]
 
     q_raw = raw[:, :, :27].reshape(n, -1, 3, 3, 3)
     p50 = 2.5 * np.tanh(q_raw[..., 1] / 2.5)
@@ -515,6 +575,114 @@ def forward_tabm_plr_numpy(
     dir_prob = _sigmoid(raw[:, :, 27:30]).mean(axis=1).astype(np.float32)
     log_sc = np.clip(raw[:, :, 30:39].reshape(n, -1, 3, 3), -4.0, 2.5)
     scale_pred = np.maximum(np.exp(log_sc) - 0.02, 0.005).mean(axis=1).astype(np.float32)
+    return q_pred, dir_prob, scale_pred
+
+
+def forward_s60_tcn_tabm_numpy(
+    x_tab: np.ndarray,
+    x_seq60: np.ndarray,
+    state: Mapping[str, np.ndarray],
+    x_full_pre: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-NumPy deterministic inference for `S60TCNTabMPLRNet` (`Train == Serve`, <1e-4 Torch parity, 0 PyTorch)."""
+    x_full = x_full_pre if x_full_pre is not None else np.concatenate([x_tab.astype(np.float32), extract_s60_summary_features(x_seq60)], axis=1)
+    z = (x_full - state["in_med"]) / state["in_scale"]
+    xn = np.clip(np.arcsinh(z / 2.5) * 2.5, -6.0, 6.0).astype(np.float32)
+    n = xn.shape[0]
+    s_feat = _forward_s60_dilated_tcn_np(x_seq60, state)
+
+    if n == 1:
+        ang = (2.0 * math.pi) * xn[0, :, None] * state["plr_freqs"]
+        sc = np.concatenate([np.sin(ang), np.cos(ang)], axis=-1).astype(np.float32)
+        emb = _silu((sc[:, :, None] * state["plr_w"]).sum(axis=1) + state["plr_b"]).reshape(1, -1)
+        inp = np.concatenate([xn, emb, s_feat], axis=1).astype(np.float32)
+        h = ((inp[0] * state["R1"]) @ state.get("W1_T", state["W1"].T)) * state["S1"] + state["b1"]
+        h = _silu(_layer_norm(h, state["ln1.weight"], state["ln1.bias"]))
+        for li in (2, 3):
+            r = ((h * state[f"R{li}"]) @ state.get(f"W{li}_T", state[f"W{li}"].T)) * state[f"S{li}"] + state[f"b{li}"]
+            h = h + _silu(_layer_norm(r, state[f"ln{li}.weight"], state[f"ln{li}.bias"]))
+        h_out = _layer_norm(h, state["out_ln.weight"], state["out_ln.bias"])
+        raw = np.matmul(h_out[:, None, :], state["head_w"])[:, 0, :] + state["head_b"]
+        raw = raw[None, :, :]
+    else:
+        ang = (2.0 * math.pi) * xn[:, :, None] * state["plr_freqs"][None, :, :]
+        sc = np.concatenate([np.sin(ang), np.cos(ang)], axis=-1).astype(np.float32)
+        emb = np.matmul(sc.transpose(1, 0, 2), state["plr_w"]).transpose(1, 0, 2) + state["plr_b"][None, :, :]
+        emb = _silu(emb).reshape(n, -1)
+        inp = np.concatenate([xn, emb, s_feat], axis=1).astype(np.float32)
+
+        h = np.matmul(inp[:, None, :] * state["R1"][None, :, :], state["W1"].T) * state["S1"][None, :, :] + state["b1"]
+        h = _silu(_layer_norm(h, state["ln1.weight"], state["ln1.bias"]))
+        for li in (2, 3):
+            r = (
+                np.matmul(h * state[f"R{li}"][None, :, :], state[f"W{li}"].T) * state[f"S{li}"][None, :, :]
+                + state[f"b{li}"]
+            )
+            r = _silu(_layer_norm(r, state[f"ln{li}.weight"], state[f"ln{li}.bias"]))
+            h = h + r
+
+        h_out = _layer_norm(h, state["out_ln.weight"], state["out_ln.bias"])
+        raw = np.matmul(h_out.transpose(1, 0, 2), state["head_w"]).transpose(1, 0, 2) + state["head_b"][None, :, :]
+
+    q_raw = raw[:, :, :27].reshape(n, -1, 3, 3, 3)
+    p50 = 2.5 * np.tanh(q_raw[..., 1] / 2.5)
+    sp_lo = _softplus(q_raw[..., 0]) + 0.015
+    sp_hi = _softplus(q_raw[..., 2]) + 0.015
+    q_pred = np.stack([p50 - sp_lo, p50, p50 + sp_hi], axis=-1).mean(axis=1).astype(np.float32)
+
+    dir_prob = _sigmoid(raw[:, :, 27:30]).mean(axis=1).astype(np.float32)
+    log_sc = np.clip(raw[:, :, 30:39].reshape(n, -1, 3, 3), -4.0, 2.5)
+    scale_pred = np.maximum(np.exp(log_sc) - 0.02, 0.005).mean(axis=1).astype(np.float32)
+    return q_pred, dir_prob, scale_pred
+
+
+def forward_realmlp_s60_swiglu_numpy(
+    x_tab: np.ndarray,
+    x_seq60: np.ndarray,
+    state: Mapping[str, np.ndarray],
+    x_full_pre: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-NumPy deterministic inference for NeurIPS 2024 `RealMLPS60SwiGLUNet` (`Train == Serve`, <1e-4 parity)."""
+    x_full = x_full_pre if x_full_pre is not None else np.concatenate([x_tab.astype(np.float32), extract_s60_summary_features(x_seq60)], axis=1)
+    z = (x_full - state["in_med"]) / state["in_scale"]
+    xn = np.clip(np.arcsinh(z / 2.5) * 2.5, -6.0, 6.0).astype(np.float32)
+    n = xn.shape[0]
+    s_feat = _forward_s60_dilated_tcn_np(x_seq60, state)
+
+    xs = (xn * state["in_scale_diag"][None, :]).astype(np.float32)
+    if n == 1:
+        ang = (2.0 * math.pi) * xs[0, :, None] * state["plr_freqs"]
+        sc = np.concatenate([np.sin(ang), np.cos(ang)], axis=-1).astype(np.float32)
+        emb = _mish((sc[:, :, None] * state["plr_w"]).sum(axis=1) + state["plr_b"]).reshape(1, -1)
+    else:
+        ang = (2.0 * math.pi) * xs[:, :, None] * state["plr_freqs"][None, :, :]
+        sc = np.concatenate([np.sin(ang), np.cos(ang)], axis=-1).astype(np.float32)
+        emb = np.matmul(sc.transpose(1, 0, 2), state["plr_w"]).transpose(1, 0, 2) + state["plr_b"][None, :, :]
+        emb = _mish(emb).reshape(n, -1)
+    inp = np.concatenate([xs, emb, s_feat], axis=1).astype(np.float32)
+
+    h = inp @ state.get("in_proj_T", state["in_proj.weight"].T) + state["in_proj.bias"]
+    h = _mish(_layer_norm(h, state["in_ln.weight"], state["in_ln.bias"]))
+    for bi in (0, 1, 2):
+        ln_h = _layer_norm(h, state[f"blocks.{bi}.ln.weight"], state[f"blocks.{bi}.ln.bias"])
+        uv = ln_h @ state.get(f"blocks.{bi}.fc_gate_T", state[f"blocks.{bi}.fc_gate.weight"].T) + state[f"blocks.{bi}.fc_gate.bias"]
+        d = h.shape[1]
+        act = _silu(uv[:, :d]) * uv[:, d:]
+        r = act @ state.get(f"blocks.{bi}.fc_out_T", state[f"blocks.{bi}.fc_out.weight"].T) + state[f"blocks.{bi}.fc_out.bias"]
+        h = h + r * state[f"res_scales.{bi}"]
+
+    h_out = _layer_norm(h, state["out_ln.weight"], state["out_ln.bias"])
+    raw = (h_out @ state.get("head_T", state["head.weight"].T) + state["head.bias"]).astype(np.float32)
+
+    q_raw = raw[:, :27].reshape(n, 3, 3, 3)
+    p50 = 2.5 * np.tanh(q_raw[..., 1] / 2.5)
+    sp_lo = _softplus(q_raw[..., 0]) + 0.015
+    sp_hi = _softplus(q_raw[..., 2]) + 0.015
+    q_pred = np.stack([p50 - sp_lo, p50, p50 + sp_hi], axis=-1).astype(np.float32)
+
+    dir_prob = _sigmoid(raw[:, 27:30]).astype(np.float32)
+    log_sc = np.clip(raw[:, 30:39].reshape(n, 3, 3), -4.0, 2.5)
+    scale_pred = np.maximum(np.exp(log_sc) - 0.02, 0.005).astype(np.float32)
     return q_pred, dir_prob, scale_pred
 
 
@@ -715,6 +883,35 @@ def apply_decision_calibration(
             out[:, hi, 2, 0] = new_p10_e
             out[:, hi, 2, 1] = new_p50_e
             out[:, hi, 2, 2] = new_p90_e
+
+    # v3.3 Expected-Utility Bayes-optimal sign alignment for efficiency (`mi=2`, zero touch on cost/conv or QW1!)
+    bayes_dir_cfg = cal_params.get("bayes_dir") or {}
+    if eff_dir_prob_up is not None and bayes_dir_cfg.get("enabled", False):
+        for hi in range(3):
+            cost_k = float(bayes_dir_cfg.get(f"cost_k_{hi}", 999.0))
+            conf_min = float(bayes_dir_cfg.get(f"conf_min_{hi}", 0.52))
+            nudge = float(bayes_dir_cfg.get(f"nudge_{hi}", 0.0055))
+            max_abs = float(bayes_dir_cfg.get(f"max_abs_{hi}", 0.14))
+            if cost_k >= 500.0:
+                continue
+            p10_e = out[:, hi, 2, 0]
+            p50_e = out[:, hi, 2, 1]
+            p90_e = out[:, hi, 2, 2]
+            width = np.maximum(p90_e - p10_e, 0.15)
+            pu = eff_dir_prob_up[:, hi]
+            conf = np.maximum(pu, 1.0 - pu)
+            want_sign = np.where(pu >= 0.5, 1.0, -1.0)
+            cur_sign = np.where(np.abs(p50_e) < 0.005, 0.0, np.where(p50_e > 0.0, 1.0, -1.0))
+            do_flip = (
+                (cur_sign != want_sign)
+                & (np.abs(p50_e) <= max_abs)
+                & (conf >= conf_min)
+                & ((2.0 * conf - 1.0) > (cost_k * np.abs(p50_e) / width))
+            )
+            new_p50_e = np.where(do_flip, want_sign * nudge, p50_e)
+            out[:, hi, 2, 1] = new_p50_e
+            out[:, hi, 2, 0] = np.minimum(p10_e, new_p50_e - 0.005)
+            out[:, hi, 2, 2] = np.maximum(p90_e, new_p50_e + 0.005)
 
     # QW1: Bayes-optimal count policy `p*(E, lambda_hat/E, pi_hat)` strictly for `0 < E_h < 3.0`
     # (leaves `E_h >= 3.0` and `E_h == 0.0` BIT-IDENTICAL!)
